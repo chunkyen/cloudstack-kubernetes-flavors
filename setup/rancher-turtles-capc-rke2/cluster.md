@@ -823,6 +823,44 @@ The `provider-id` must be `cloudstack:///{{ ds.meta_data.instance_id }}` — no 
 
 **Fix:** The ConfigMap (`20-ccm-csi-configmap.yaml`) sets `replicas: 1` and removes `podAntiAffinity` in the `cloudstack-csi-controller-deployment-rke2.yaml` key. If you are using your own upstream manifests, change to `replicas: 1` and remove the `podAntiAffinity` block.
 
+## Upgrading Management-Plane CAPI Components
+
+The **management-plane** components (Rancher, Rancher Turtles, CAPI core, CAPC, CAPRKE2) are upgraded separately from workload clusters — they are **not** managed via GitOps (Fleet/Gitea). These are the components that provision and manage your CAPC clusters. Upgrade them with `kubectl`/`helm` on the management cluster.
+
+**Component version matrix (verified 2026-08-11):**
+
+| Component | Deployment / CR | Version | Notes |
+|-----------|-----------------|---------|-------|
+| Rancher | `cattle-system/rancher` | v2.15.0 | Helm upgrade from `releases.rancher.com/server-charts/latest` |
+| Rancher Turtles | `cattle-turtles-system/rancher-turtles-controller-manager` | v0.27.0 | Requires Rancher ≥ 2.15.0 |
+| CAPI core | `cattle-capi-system/capi-controller-manager` | v1.13.3 | Turtles 0.27.0 tested against v1.13.3 |
+| kubeadm-bootstrap | `cattle-capi-system/capi-kubeadm-bootstrap-controller-manager` | v1.13.3 | Match CAPI core |
+| kubeadm-control-plane | `cattle-capi-system/capi-kubeadm-control-plane-controller-manager` | v1.13.3 | Match CAPI core |
+| CAPC (infra) | `cattle-capi-system/capc-controller-manager` | v0.6.1 | Latest |
+| CAPRKE2 bootstrap | `cattle-capi-system/rke2-bootstrap-controller-manager` | v0.25.0 | Latest |
+| CAPRKE2 control-plane | `cattle-capi-system/rke2-control-plane-controller-manager` | v0.25.0 | Latest |
+
+**Check current versions:**
+
+```bash
+kubectl get deploy -n cattle-capi-system -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image
+kubectl get capiprovider -n cattle-capi-system
+```
+
+**Upgrade order matters:**
+
+1. **Rancher** first — `helm upgrade rancher rancher-server/rancher --namespace cattle-system --version <new> --set hostname=<host> --set replicas=<n>`
+2. **Rancher Turtles** next — it must be compatible with the new Rancher version (check the chart's `catalog.cattle.io/rancher-version` annotation)
+3. **CAPI core + kubeadm providers** — keep them aligned with the CAPI version Turtles supports (Turtles 0.27.0 → CAPI v1.13.3)
+4. **CAPC + CAPRKE2** — upgrade to latest independently
+
+**Compatibility guidance:**
+
+- **Turtles 0.27.0** supports **CAPI v1.13.3** (per its release notes). Keep CAPI core + kubeadm providers at v1.13.3 unless a newer Turtles release explicitly supports a newer CAPI.
+- **Rancher 2.15.0** bundles CAPI v1.13.2; Turtles 0.27.0 bumps it to v1.13.3.
+- **CAPC v0.6.1** and **CAPRKE2 v0.25.0** are the latest releases and are compatible with this stack.
+- CAPI core and the kubeadm providers should always be upgraded **together** to the same version.
+
 ## Cleanup
 
 ```bash
