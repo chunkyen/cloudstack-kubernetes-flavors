@@ -113,7 +113,9 @@ helm template cilium cilium/cilium --version ${CILIUM_VERSION} \
   --namespace kube-system > ${network_conf_file} \
   --set kubeProxyReplacement=true \
   --set hubble.relay.enabled=true \
-  --set hubble.ui.enabled=true
+  --set hubble.ui.enabled=true \
+  --set k8sServiceHostRef.name=cilium-k8s-endpoint --set k8sServiceHostRef.key=host \
+  --set k8sServicePort=6443
 
 # --- Kubernetes Dashboard ---
 echo "Downloading dashboard..."
