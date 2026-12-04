@@ -121,8 +121,8 @@ sudo ps aux | grep -E '[k]ubeadm|[u]pgrade-kubernetes'      # orphans live on
 # Kill orphans by EXACT PID (see the pkill footgun below), then run the script manually —
 # your SSH session has no 3-minute ceiling:
 sudo bash /home/cloud/upgrade-kubernetes.sh<NNN>.sh <version> true false false true
-# args: UPGRADE_VERSION IS_MAIN_CONTROL IS_OLD_VERSION IS_EJECT_ISO EXTERNAL_CNI
-# (workers: IS_MAIN_CONTROL=false → runs `kubeadm upgrade node`, much faster)
+# args: UPGRADE_VERSION IS_CONTROL_NODE IS_OLD_VERSION IS_EJECT_ISO EXTERNAL_CNI
+# (workers: IS_CONTROL_NODE=false → runs `kubeadm upgrade node`, much faster)
 ```
 
 Leftover script copies accumulate in `/home/cloud/` — they are identical and reusable.
@@ -211,16 +211,39 @@ Namespace; while rancher-webhook is unhealthy its `failurePolicy: Fail` rejects 
 `failed` state even though the DaemonSet rolled out fine. Fix the webhook (§6) first, then simply
 re-run the same `helm upgrade --install ... --take-ownership` to complete the release.
 
-**Bake the fix into the ISO** so future CKS upgrades don't regress it — the upgrade script re-applies
-`network.yaml` on the main control node (`EXTERNAL_CNI=true` path), which would revert a live Helm
-fix. Edit the `helm template` line in `create-cilium-offline-kubernetes-binaries-iso.sh` to add:
+**Root cause (verified on charts 1.18.4 → 1.20.5):** CloudStack's cluster *creation* flow stamps the
+per-cluster API endpoint (`KUBERNETES_SERVICE_HOST`/`_PORT`) onto the Cilium DaemonSet right after
+applying `network.yaml` — the rendered chart manifest itself carries **no** endpoint when
+`k8sServiceHost` is empty. The *upgrade* path has no such stamp: its `kubectl apply -f network.yaml`
+(external-CNI path, control node) **wipes the env**, and with `kubeProxyReplacement=true` the
+apiserver Service ClusterIP is unroutable while the agents are down (Cilium owns service VIPs —
+there is no kube-proxy fallback), so the restarted agents cannot bootstrap. That is the regression.
+
+**Fix the ISO generically — do NOT bake a per-cluster IP.** Render `network.yaml` with a *runtime
+ConfigMap reference* instead of a fixed host (edit the `helm template` line in
+`create-cilium-offline-kubernetes-binaries-iso.sh`):
 
 ```
---set k8sServiceHost=<control-plane-node-IP> --set k8sServicePort=6443
+--set k8sServiceHostRef.name=cilium-k8s-endpoint --set k8sServiceHostRef.key=host \
+--set k8sServicePort=6443
 ```
 
-(the control plane's guest-network IP is reachable from node host networking regardless of Cilium
-state — that is the whole point; the Service ClusterIP is not).
+This renders `KUBERNETES_SERVICE_HOST` as `valueFrom.configMapKeyRef`, resolved by **kubelet** at
+pod start (no chicken-and-egg), and every future `kubectl apply` re-asserts the *generic*
+reference instead of wiping a per-cluster value. One ISO per Kubernetes version then serves every
+cluster. Per cluster, create the ConfigMap **once** — upgrades never touch it:
+
+```
+kubectl -n kube-system create configmap cilium-k8s-endpoint --from-literal=host=<control-plane-IP>
+```
+
+Notes: the reference renders **non-optional** — create the ConfigMap before applying the manifest
+or pods sit in `CreateContainerConfigError`. `k8sServicePort=6443` is cluster-neutral (kubeadm) and
+safe to bake. `k8sServiceHost: auto` is **not** usable here: it is a helm-*time* lookup against
+`kube-public/cluster-info` (the chart template hard-fails without a live cluster) and cannot
+resolve in an ISO built before the target cluster exists. A baked
+`--set k8sServiceHost=<control-plane-IP>` still works but makes the ISO cluster-specific — use
+only as a one-off escape hatch.
 
 ---
 
