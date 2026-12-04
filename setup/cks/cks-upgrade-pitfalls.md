@@ -347,6 +347,8 @@ Keep such images on **every schedulable node**, and re-check after upgrades and 
 | Two KubernetesSupportedVersions with the same semanticversion (e.g. calico + cilium builds) | a sloppy `$(...)` with two UUIDs passes a stray arg and targets the wrong row | select by name, print `name \| id`, use the exact UUID |
 | Lossy SSH `Result output:` in mgmt logs | misdiagnosis (looked like a corrupt image tar) | reproduce the step manually on the node to see the real stderr |
 | `asyncblock=true` cmk clients | poll wedged jobs forever; `connection refused` after an mgmt restart is the client dying | check `queryAsyncJobResult` server-side |
+| `resizeVolume` on a ROOT volume | `Failed to resize Root volume. The service offering … has been configured with a root disk size…` — also when passing `serviceofferingid`, also after `scaleVirtualMachine` to a bigger-root offering | pass **both** `diskofferingid=<offering at the target size>` **and** `size=<GB>` in the one `resizeVolume` call (VM stopped); guest partition grows at next boot via `growpart` |
+| CSI controller pods `Pending`, "untolerated taint(s)" | not a scheduling bug: kubelet added `node.kubernetes.io/disk-pressure` (e.g. two full image sets on a small root disk after an upgrade) and the controller only tolerates `control-plane` | free space (`ctr -n k8s.io images rm` old versions + `ctr -n k8s.io content prune references`), then clear the stale taint `kubectl taint node <n> node.kubernetes.io/disk-pressure-` |
 
 ---
 
