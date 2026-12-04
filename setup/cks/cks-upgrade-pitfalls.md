@@ -293,11 +293,37 @@ kubectl get validatingwebhookconfiguration rancher.cattle.io -o json \
   | jq -r '.webhooks[0].clientConfig.caBundle' | base64 -d | openssl x509 -noout -subject
 ```
 
-Fix (deterministic, no cert math): **once 6a is fixed, delete the webhook pod.** On startup it
-rotates `cattle-webhook-tls` and republishes a bundle consistent with what it serves (its own
-CA). Manual bundle patching also works (jq-rebuild both webhook configurations with the issuer
-CA) but the config reconciler races you — `kubectl apply` returning
-`the object has been modified` is that race, and it will overwrite your values.
+**Root cause of the whole webhook saga (learned across three rounds):** there are **two competing
+caBundle publishers** — the webhook leader ("elected leader: will manage webhook configurations" /
+"Applying webhook config") publishes its *own* serving chain's CA, while **Rancher**, at every
+startup, republishes the `cattle-webhook-ca` secret's contents (its **dynamiclistener CA**,
+`dynamiclistener-ca@…`) into every webhook configuration. Last writer wins → the bundle flips
+between two CAs and every intercepted write fails with `x509: certificate signed by unknown
+authority`. A crashlooping Rancher re-publishes on every attempt, so the flapping is self-feeding.
+Rancher also makes itself the first victim: its startup creates a namespace, the
+`rancher.cattle.io.namespaces` webhook rejects the write (`failurePolicy: Fail`), `[FATAL]`, loop.
+
+**The catch-22:** the fix writes the serving secret `cattle-webhook-tls` — itself guarded by the
+`rancher.cattle.io.secrets` webhook (`failurePolicy: Fail` on sensitive secret types) — so the
+broken webhook blocks the write that would fix it. Escape (proven): flip both `rancher.cattle.io`
+configurations to `failurePolicy: Ignore` (config writes are NOT intercepted), write the fixed
+pair below, recycle the webhook pod, verify with the probe, restore `Fail`, probe again.
+
+**The durable fix (survives every pod restart — unlike every other variant):** sign the serving
+pair with **Rancher's own dynamiclistener CA** (cert+key live in `cattle-webhook-ca`), so the
+bundle Rancher keeps republishing is *always* the correct anchor:
+
+- CN must match the webhook's own pattern `cattle-system-cattle-webhook-tls@<unix-epoch>` — a
+  differently-shaped CN gets the pair **regenerated** at the next pod start
+- `tls.crt` must be **leaf + CA concatenated (2 PEM blocks)**, exactly as the webhook writes its
+  own pairs (a single-block cert gets regenerated)
+- SANs: `rancher-webhook.cattle-system.svc`, `…svc.cluster.local`, `rancher-webhook`, `localhost`
+- sign with `openssl x509 -req … -CA cattle-webhook-ca.crt -CAkey cattle-webhook-ca.key`
+
+With that pair live: serving-cert issuer = bundle subject = `dynamiclistener-ca@…` no matter who
+publishes next. (Rancher may even re-issue the pair from its own CA — even better.) "Delete the
+pod so it re-publishes a consistent bundle" is NOT durable: the pod regenerates self-signed pairs
+whenever the stored pair doesn't verify against `cattle-webhook-ca`.
 
 End-to-end probe (safe, no side effects — runs the full admission TLS path):
 
@@ -399,3 +425,37 @@ helm upgrade --install cilium cilium/cilium --version <ver> -n kube-system \
 6. Let each stage settle and verify (probe + identity checks) before the next; almost every
    hour lost in this incident was a *second-order* effect of a fix applied on top of an
    unverified state.
+
+---
+
+## 11. Two upgrades later: fixed vs. recurring tax
+
+Honest ledger after back-to-back painful upgrades (1.35→1.36.2 and 1.36.2→1.37.3). `kubeadm`
+itself broke nothing in either; ~90% of the pain was the ecosystem around the cluster.
+
+**Fixed structurally (won't recur):**
+
+- Per-cluster ISOs — eliminated: `k8sServiceHostRef` makes one ISO per Kubernetes version serve
+  every cluster (§5). The per-cluster cost is one ConfigMap, once, ever.
+- Webhook TLS incoherence — the three artifacts now share one CA anchor (§6b), which survives pod
+  restarts and both publishers' re-publishes.
+- Root-disk sizing — a control plane carrying two image sets does not fit in 20GB. Give new
+  clusters 30GB+ roots from birth; the gotcha table covers the resize if caught late.
+- Every failure mode above is greppable by its exact error string in this document.
+
+**Recurring tax (will hit every upgrade until fixed upstream):**
+
+- **CloudStack's SSH executor ceiling (~203s) vs. `upgrade-kubernetes.sh` (3–4 min cold).** With
+  cold image caches the node script cannot fit; the orphan/`Text file busy` cascade of §2 is then
+  guaranteed on the control plane. The warm-cache endgame usually squeaks through, but the manual
+  `nohup` run per node remains part of the workflow. **Upstream issue candidate for
+  `apache/cloudstack`:** lengthen (or parametrize) the SSH command timeout used by
+  `KubernetesClusterUpgradeWorker` for per-node upgrade commands.
+- **Latent node damage resurfaces at upgrade time** — drains finally schedule pods onto nodes
+  nobody has used in months, exposing long-corrupt layers (exactly reproducible SIGBUS/exit 135
+  on one node, fine on another, with byte-identical image content and clean hardware logs). The
+  diagnostic recipe that isolates it: run the container's real entrypoint at node level with the
+  pod's exact args and **capture the exit code without pipes** (`ctr run … > file 2>&1; echo $?` —
+  `ctr run` pipes mask everything), pin the workload to another node as the split test, and use a
+  re-`import`'s `total: 0.0 B` as proof the content is byte-identical (dedup hit). Reboot the node
+  before blaming the image.
