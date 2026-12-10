@@ -293,37 +293,57 @@ kubectl get validatingwebhookconfiguration rancher.cattle.io -o json \
   | jq -r '.webhooks[0].clientConfig.caBundle' | base64 -d | openssl x509 -noout -subject
 ```
 
-**Root cause of the whole webhook saga (learned across three rounds):** there are **two competing
-caBundle publishers** — the webhook leader ("elected leader: will manage webhook configurations" /
-"Applying webhook config") publishes its *own* serving chain's CA, while **Rancher**, at every
-startup, republishes the `cattle-webhook-ca` secret's contents (its **dynamiclistener CA**,
-`dynamiclistener-ca@…`) into every webhook configuration. Last writer wins → the bundle flips
-between two CAs and every intercepted write fails with `x509: certificate signed by unknown
-authority`. A crashlooping Rancher re-publishes on every attempt, so the flapping is self-feeding.
-Rancher also makes itself the first victim: its startup creates a namespace, the
-`rancher.cattle.io.namespaces` webhook rejects the write (`failurePolicy: Fail`), `[FATAL]`, loop.
+**Root cause of the whole webhook saga (learned across four rounds; mechanism corrected 2026-12-10
+against wrangler `needacert` + `dynamiclistener` source):** there is **one authoritative bundle
+writer** — `needacert`, which runs **inside the rancher pod** (not the webhook pod), watches the
+`rancher-webhook` Service annotation `need-a-cert.cattle.io/secret-name`, and injects every webhook
+configuration's `caBundle` as a **byte-identical copy of `cattle-webhook-tls`'s `tls.crt`**
+(`CABundleModeFullChain`, the default; verified with `cmp`). The wedge is therefore *not* two
+CA publishers — it is **the pod serving a different cert than the secret contains**: at boot the
+webhook pod's dynamiclistener mints/rewrites a pair while its save-back fails (`no route to host`,
+Cilium not yet converged), or a restart triggers dynamiclistener's known rotation-on-restart
+(rancher/rancher#35978), and the pod keeps serving the old file-loaded leaf while `caBundle`
+follows the rewritten secret. Serving cert ∉ bundle → `x509: certificate signed by unknown
+authority` → every intercepted write fails. Rancher makes itself the first victim: its startup
+creates a namespace, the `rancher.cattle.io.namespaces` webhook rejects the write
+(`failurePolicy: Fail`), `[FATAL]`, loop — and each crashloop restart re-runs needacert, so the
+state is re-asserted, not healed, until the **webhook pod** is recycled.
+
+`cattle-webhook-ca` (subject `…-tls-ca, O=rancher`) is only the CA the webhook's dynamiclistener
+uses for on-the-fly `CN=dynamic` SAN issuance — **nothing publishes it into the caBundle**; every
+observed bundle matched `tls.crt`, never `cattle-webhook-ca`.
 
 **The catch-22:** the fix writes the serving secret `cattle-webhook-tls` — itself guarded by the
 `rancher.cattle.io.secrets` webhook (`failurePolicy: Fail` on sensitive secret types) — so the
 broken webhook blocks the write that would fix it. Escape (proven): flip both `rancher.cattle.io`
-configurations to `failurePolicy: Ignore` (config writes are NOT intercepted), write the fixed
-pair below, recycle the webhook pod, verify with the probe, restore `Fail`, probe again.
+configurations to `failurePolicy: Ignore` (config writes are NOT intercepted), recycle the webhook
+pod (recovery below), verify with the probe, restore `Fail`, probe again.
 
-**The durable fix (survives every pod restart — unlike every other variant):** sign the serving
-pair with **Rancher's own dynamiclistener CA** (cert+key live in `cattle-webhook-ca`), so the
-bundle Rancher keeps republishing is *always* the correct anchor:
+**What does NOT work (proven 2026-12-10, two attempts):** writing an externally-signed serving
+pair (even one signed by `cattle-webhook-ca` with the epoch CN pattern and 2-block `tls.crt`) is
+**regenerated within seconds** — once at webhook pod start, and again by needacert's
+secret-change handler while the pod runs. needacert's acceptance check
+(`wrangler/pkg/needacert updateSecret`) is exact, order-sensitive equality:
 
-- CN must match the webhook's own pattern `cattle-system-cattle-webhook-tls@<unix-epoch>` — a
-  differently-shaped CN gets the pair **regenerated** at the next pod start
-- `tls.crt` must be **leaf + CA concatenated (2 PEM blocks)**, exactly as the webhook writes its
-  own pairs (a single-block cert gets regenerated)
-- SANs: `rancher-webhook.cattle-system.svc`, `…svc.cluster.local`, `rancher-webhook`, `localhost`
-- sign with `openssl x509 -req … -CA cattle-webhook-ca.crt -CAkey cattle-webhook-ca.key`
+- `cert.DNSNames[1:]` must equal **exactly** the sorted set `rancher-webhook.cattle-system`,
+  `rancher-webhook.cattle-system.svc`, `rancher-webhook.cattle-system.svc.cluster.local` —
+  **any extra SAN (`localhost`, bare `rancher-webhook`, …) or any omission fails the comparison
+  and forces regeneration** (supersets do not pass an equality check)
+- cert must be >60 days from expiry (`Now+24*60h` renewal horizon)
+- `DNSNames[0]` (the CN-form entry) is skipped by the check; CN pattern
+  `cattle-system-cattle-webhook-tls@<unix-epoch>` matches what the minter writes
 
-With that pair live: serving-cert issuer = bundle subject = `dynamiclistener-ca@…` no matter who
-publishes next. (Rancher may even re-issue the pair from its own CA — even better.) "Delete the
-pod so it re-publishes a consistent bundle" is NOT durable: the pod regenerates self-signed pairs
-whenever the stored pair doesn't verify against `cattle-webhook-ca`.
+Even a pair passing all of the above was still rotation-killed at the next webhook pod restart
+(dynamiclistener rotation-on-restart). **Do not chase a hand-signed durable pair.**
+
+**The reliable recovery (the secret is the source of truth — caBundle follows it automatically):**
+once CNI routes have converged, **recycle the webhook pod**: dynamiclistener re-mints + saves a
+fresh self-consistent pair, needacert re-injects it into every `caBundle`, and serving/bundle
+agree by construction. Sequence: flip both `rancher.cattle.io` configs to `failurePolicy: Ignore`
+only if the secret is currently unwritable (catch-22), `kubectl delete pod -n cattle-system
+-l app=rancher-webhook`, wait for ready + ~30 s (leader election + needacert sync), then probe.
+Rancher pods need no restart unless their backoff is high — delete them last to reset crashloop
+backoff and confirm 0 restarts / no `unknown authority` in the last log lines.
 
 End-to-end probe (safe, no side effects — runs the full admission TLS path):
 
@@ -331,9 +351,10 @@ End-to-end probe (safe, no side effects — runs the full admission TLS path):
 kubectl create ns zz-probe --dry-run=server
 ```
 
-Secrets inventory that matters: `cattle-webhook-tls` (serving pair, mounted by the pod),
-`cattle-webhook-ca` (Rancher's dynamiclistener CA + key — the reconciler's source), plus the
-`tls-rancher-*` family used by Rancher itself.
+Secrets inventory that matters: `cattle-webhook-tls` (serving pair, mounted by the pod — **and**
+the byte-level source of every `caBundle` via needacert), `cattle-webhook-ca` (the CA the webhook's
+dynamiclistener uses for on-the-fly `CN=dynamic` SAN issuance; never observed in a bundle), plus
+the `tls-rancher-*` family used by Rancher itself.
 
 ---
 
