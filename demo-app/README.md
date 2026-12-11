@@ -1,77 +1,82 @@
 # Demo App — Bank of Anthos
 
-A minimal demo app for testing CloudStack Kubernetes infrastructure, specifically:
+Demo app for exercising CloudStack Kubernetes infrastructure (CSI-backed PVCs, CCM LoadBalancer).
 
-- **CloudStack CSI driver** — persistent volume claims backed by CloudStack primary storage (via `volumeClaimTemplates` on StatefulSets)
-- **Cloud Controller Manager (CCM)** — LoadBalancer services that automatically provision a CloudStack public IP + load balancer rule pointing to the backend pods
+---
 
-## Source
-Based on [GoogleCloudPlatform/bank-of-anthos](https://github.com/GoogleCloudPlatform/bank-of-anthos), adapted for non-GKE clusters.
+# Bank of Anthos — Kubernetes manifests (v0.6.11)
+(source: `GoogleCloudPlatform/bank-of-anthos` tag `v0.6.11`, Apache-2.0).
 
-### Changes from upstream
-- Removed GKE-specific dependencies (Istio annotations, `iam.gke.io` workload identity)
-- Database pods (`accounts-db`, `ledger-db`) use PVC-backed storage via CloudStack CSI instead of ephemeral volumes
-- JWT secret moved to root folder alongside other manifests for simplicity
-- All deployments use the default service account
-- `ENABLE_METRICS` and `ENABLE_TRACING` set to `false` in all applicable deployments, disabling Google Cloud Operations telemetry as described in the [upstream environments docs](https://github.com/GoogleCloudPlatform/bank-of-anthos/blob/main/docs/environments.md)
+All container images are pinned by **tag + digest** from the public registry
+`us-central1-docker.pkg.dev/bank-of-anthos-ci/bank-of-anthos/*:v0.6.11@sha256:…`.
 
-## Prerequisites
+## Contents
 
-A **CloudStack StorageClass** must exist before applying the manifests, otherwise PVCs for `accounts-db` and `ledger-db` will fail to bind. See the [example StorageClass](https://github.com/cloudstack/cloudstack-csi-driver/blob/main/examples/k8s/0-storageclass.yaml) from the CSI driver repository.
+| File | Workload |
+|---|---|
+| `jwt-secret.yaml` | HS256 JWT signing secret (applied first) |
+| `config.yaml` | Shared ConfigMap (`USE_DEMO_DATA`, poll intervals) |
+| `accounts-db.yaml` | PostgreSQL for accounts (StatefulSet, PVC 10Gi) |
+| `ledger-db.yaml` | PostgreSQL for ledger (StatefulSet, PVC 10Gi) |
+| `userservice.yaml` | User auth/registration service |
+| `contacts.yaml` | Contacts service |
+| `balance-reader.yaml` | Read-only balance queries (Java) |
+| `ledger-writer.yaml` | Transaction writer (Java) |
+| `transaction-history.yaml` | Transaction history (Java) |
+| `frontend.yaml` | Web UI + `LoadBalancer` Service |
+| `loadgenerator.yaml` | Locust traffic generator |
 
-## Quick Start
+## Deploy
 
-```bash
-# Apply all manifests
-cd demo-app
-kubectl apply -f manifests/
-
-# Wait for pods to be ready
-kubectl wait --for=condition=ready pod -l application=bank-of-anthos --timeout=300s
-
-# Get the frontend LoadBalancer IP (provisioned by CCM)
-kubectl get svc frontend
+```sh
+kubectl create namespace bank
+kubectl apply -n bank -f .
+kubectl get pods -n bank
 ```
 
-The `frontend` service is type **LoadBalancer** — after a few minutes, CloudStack CCM will assign a public IP and configure load balancing to the frontend pods.
+The frontend Service is type `LoadBalancer`; the assigned IP shows up in
+`kubectl get svc -n bank frontend`.
 
-## Manifests
+## Notes for non-GKE clusters
 
-All manifests are in the `manifests/` directory:
+- **Storage**: PVCs request the cluster's **default** StorageClass. On clusters
+  without one, either mark your CSI StorageClass as default or set
+  `storageClassName: <your-sc>` in `accounts-db.yaml` and `ledger-db.yaml`
+  (e.g. `cloudstack-standard` on Apache CloudStack with the CloudStack CSI).
+- **Disk offering**: dynamic volume sizes (10Gi) need a StorageClass backed by a
+  *custom* disk offering — a fixed-size (e.g. "Small") offering cannot satisfy
+  arbitrary PVC sizes.
+- **Java services on modern kernels (important)**: the images (verified on
+  v0.6.11) bundle Temurin **JDK 17.0.4.1**, which is affected by
+  [JDK-8287073](https://bugs.openjdk.org/browse/JDK-8287073) (NPE in
+  `CgroupV2Subsystem.getInstance()` -> Spring Boot crashes at the
+  `ProcessorMetrics` bean). Upstream has no fix. Add this env var to the three
+  Java deployments (`balance-reader`, `ledger-writer`, `transaction-history`)
+  until the images ship JDK >= 17.0.5:
 
-| File | Description |
-|------|-------------|
-| `config.yaml` | Shared ConfigMaps (env vars, API endpoints, demo data) |
-| `accounts-db.yaml` | PostgreSQL for accounts — StatefulSet with PVC via CloudStack CSI |
-| `ledger-db.yaml` | PostgreSQL for ledger — StatefulSet with PVC via CloudStack CSI |
-| `frontend.yaml` | Web UI + LoadBalancer service (tests CCM) |
-| `balance-reader.yaml` | Balance reader microservice |
-| `contacts.yaml` | Contacts microservice |
-| `ledger-writer.yaml` | Ledger writer microservice |
-| `transaction-history.yaml` | Transaction history microservice |
-| `userservice.yaml` | User service (login) |
-| `loadgenerator.yaml` | Optional load generator |
-| `jwt-secret.yaml` | JWT signing keypair (Secret) |
+  ```yaml
+  - name: SPRING_AUTOCONFIGURE_EXCLUDE
+    value: org.springframework.boot.actuate.autoconfigure.metrics.SystemMetricsAutoConfiguration
+  ```
 
-### Ubuntu 26 / cgroup v2 compatibility
+  (Recommended workaround from [micrometer#2800](https://github.com/micrometer-metrics/micrometer/issues/2800);
+  it only disables system metrics binding.)
+- **LoadBalancer IPs**: on CloudStack the CCM provisions a public IP + LB rule
+  for the frontend service automatically (requires an available public IP).
 
-The Java services (`balance-reader`, `ledger-writer`, `transaction-history`) use a container image with **JDK 17.0.4.1**, which has a known incompatibility with cgroup v2 on **Ubuntu 26**. The Spring Boot `ProcessorMetrics` bean triggers a `NullPointerException` when the JDK attempts to read cgroup v2 info.
+## Version
 
-**Symptom:** Pods crash-loop with:
-```
-Cannot invoke "jdk.internal.platform.CgroupInfo.getMountPoint()" because "<parameter1>" is null
-```
+- Upstream tag: `v0.6.11` (Spring Boot 3.5.16 stack)
+- Base manifests from upstream `kubernetes-manifests/` + `extras/jwt/jwt-secret.yaml`
 
-**Fix:** Use the patched manifests in `manifests/cgroupv2-jdk17-compat/` instead of the upstream versions. These add the `SPRING_AUTOCONFIGURE_EXCLUDE` environment variable to skip the problematic auto-configuration:
+### Adjustments vs upstream (non-GKE)
 
-```bash
-kubectl apply -f manifests/cgroupv2-jdk17-compat/
-```
-
-This applies to **any Kubernetes flavor** (RKE2, kubeadm CAPC, CKS) running on Ubuntu 26 hosts — it's an OS-level cgroup v2 layout issue with JDK 17.0.4.1, not specific to a particular Kubernetes distribution. While only tested on RKE2 so far, the same JDK limitation would theoretically affect CKS and kubeadm CAPC clusters on Ubuntu 26 as well.
-
-## Cleanup
-
-```bash
-kubectl delete -f manifests/
-```
+- `ENABLE_TRACING: "false"` in all six services — upstream ships `"true"`,
+  which onboards Google Cloud Trace (GKE/GCP-only); off-GKE it only errors.
+- `ENABLE_METRICS: "false"` in the three Java services (same rationale).
+- `SPRING_AUTOCONFIGURE_EXCLUDE` added to the three Java services
+  (JDK-8287073 workaround, see above).
+- Everything else (GKE ServiceAccount annotations, `environment: development`
+  labels, emptyDir databases) is upstream as-is — inert outside GKE.
+  Upstream databases are **emptyDir** (ephemeral); swap in a
+  `volumeClaimTemplate` for persistence.
